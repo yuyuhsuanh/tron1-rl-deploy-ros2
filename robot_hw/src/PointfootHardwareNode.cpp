@@ -98,9 +98,9 @@ static void subscribeSensorJoyCallback(const limxsdk::SensorJoyConstPtr& msg) {
     }
   }
 
-  // Publishing cmd_vel based on joystick input
+  // Publishing cmd_vel based on joystick input (publisher is null when use_joystick_cmd_vel is false)
   int left_horizon, left_vertical, right_horizon, right_vertical;
-  if (declareAndCheckParameter("joystick_axes.left_horizon", left_horizon) 
+  if (cmd_vel_pub_ && declareAndCheckParameter("joystick_axes.left_horizon", left_horizon) 
     && declareAndCheckParameter("joystick_axes.left_vertical", left_vertical)
     && declareAndCheckParameter("joystick_axes.right_horizon", right_horizon)
     && declareAndCheckParameter("joystick_axes.right_vertical", right_vertical)) {
@@ -185,7 +185,12 @@ int main(int argc, char* argv[]) {
   }
 
   // Create a publisher for velocity commands
-  cmd_vel_pub_ = hw_loop_->getNode()->create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
+  // Set use_joystick_cmd_vel:=false when another node (e.g. rqt_robot_steering) owns /cmd_vel
+  bool use_joystick_cmd_vel = true;
+  declareAndCheckParameter("use_joystick_cmd_vel", use_joystick_cmd_vel);
+  if (use_joystick_cmd_vel) {
+    cmd_vel_pub_ = hw_loop_->getNode()->create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
+  }
 
   // Subscribe to joystick and diagnostic messages
   robot_->subscribeSensorJoy(&subscribeSensorJoyCallback);

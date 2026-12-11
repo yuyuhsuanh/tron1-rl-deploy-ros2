@@ -59,7 +59,7 @@ namespace robot_controllers
       RCLCPP_INFO(rclcpp::get_logger("WheelfootController"), "starting hybridJointHandle: %f", defaultJointAngles_[i]);
     }
 
-    standPercent_ += 1 / (standDuration_ * loopFrequency_);
+    standPercent_ = 1 / (standDuration_ * loopFrequency_);  // reset: member is never initialized
 
     loopCount_ = 0;
 
@@ -71,6 +71,8 @@ namespace robot_controllers
     switch (mode_)
     {
     case Mode::STAND:
+      // NOTE: in isaaclab order 1/5 are abad_R/knee_R, not the hips. Kept on purpose: with free wheels,
+      // the "correct" hip pose (+-0.9) tips the robot over when it gets up from the floor (tested 0/5 vs 5/5).
       initJointAngles_(1, 0) = -0.9;
       initJointAngles_(5, 0) = 0.9;
       handleStandMode();

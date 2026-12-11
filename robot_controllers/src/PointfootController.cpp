@@ -59,7 +59,7 @@ namespace robot_controllers
       RCLCPP_INFO(rclcpp::get_logger("PointfootController"), "starting hybridJointHandle: %f", defaultJointAngles_[i]);
     }
 
-    standPercent_ += 1 / (standDuration_ * loopFrequency_);
+    standPercent_ = 1 / (standDuration_ * loopFrequency_);  // reset: member is never initialized
 
     loopCount_ = 0;
 
