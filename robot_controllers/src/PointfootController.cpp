@@ -202,9 +202,9 @@ namespace robot_controllers
     policyOutputShapes_.clear();
     for (size_t i = 0; i < policySessionPtr_->GetInputCount(); i++)
     {
-      policyInputNames_.push_back(policySessionPtr_->GetInputName(i, allocator));
+      policyInputNames_.push_back(strdup(policySessionPtr_->GetInputNameAllocated(i, allocator).get()));
       policyInputShapes_.push_back(policySessionPtr_->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape());
-      RCLCPP_INFO(rclcpp::get_logger("PointfootController"), "GetInputName: %s", policySessionPtr_->GetInputName(i, allocator));
+      RCLCPP_INFO(rclcpp::get_logger("PointfootController"), "GetInputName: %s", policySessionPtr_->GetInputNameAllocated(i, allocator).get());
       std::vector<int64_t> shape = policySessionPtr_->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
       std::string shapeString;
       for (size_t j = 0; j < shape.size(); ++j)
@@ -219,8 +219,8 @@ namespace robot_controllers
     }
     for (size_t i = 0; i < policySessionPtr_->GetOutputCount(); i++)
     {
-      policyOutputNames_.push_back(policySessionPtr_->GetOutputName(i, allocator));
-      RCLCPP_INFO(rclcpp::get_logger("PointfootController"), "GetOutputName: %s", policySessionPtr_->GetOutputName(i, allocator));
+      policyOutputNames_.push_back(strdup(policySessionPtr_->GetOutputNameAllocated(i, allocator).get()));
+      RCLCPP_INFO(rclcpp::get_logger("PointfootController"), "GetOutputName: %s", policySessionPtr_->GetOutputNameAllocated(i, allocator).get());
       policyOutputShapes_.push_back(policySessionPtr_->GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape());
       std::vector<int64_t> shape = policySessionPtr_->GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
       std::string shapeString;
@@ -243,9 +243,9 @@ namespace robot_controllers
     encoderInputShapes_.clear();
     encoderOutputShapes_.clear();
     for (size_t i = 0; i < encoderSessionPtr_->GetInputCount(); i++) {
-      encoderInputNames_.push_back(encoderSessionPtr_->GetInputName(i, allocator));
+      encoderInputNames_.push_back(strdup(encoderSessionPtr_->GetInputNameAllocated(i, allocator).get()));
       encoderInputShapes_.push_back(encoderSessionPtr_->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape());
-      RCLCPP_INFO(rclcpp::get_logger("PointfootController"), "GetInputName: %s", encoderSessionPtr_->GetInputName(i, allocator));
+      RCLCPP_INFO(rclcpp::get_logger("PointfootController"), "GetInputName: %s", encoderSessionPtr_->GetInputNameAllocated(i, allocator).get());
       std::vector<int64_t> shape = encoderSessionPtr_->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
       std::string shapeString;
       for (size_t j = 0; j < shape.size(); ++j) {
@@ -257,8 +257,8 @@ namespace robot_controllers
       RCLCPP_INFO(rclcpp::get_logger("PointfootController"), "Shape: [%s]", shapeString.c_str());
     }
     for (size_t i = 0; i < encoderSessionPtr_->GetOutputCount(); i++) {
-      encoderOutputNames_.push_back(encoderSessionPtr_->GetOutputName(i, allocator));
-      RCLCPP_INFO(rclcpp::get_logger("PointfootController"), "GetOutputName: %s", encoderSessionPtr_->GetOutputName(i, allocator));
+      encoderOutputNames_.push_back(strdup(encoderSessionPtr_->GetOutputNameAllocated(i, allocator).get()));
+      RCLCPP_INFO(rclcpp::get_logger("PointfootController"), "GetOutputName: %s", encoderSessionPtr_->GetOutputNameAllocated(i, allocator).get());
       encoderOutputShapes_.push_back(encoderSessionPtr_->GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape());
       std::vector<int64_t> shape = encoderSessionPtr_->GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
       std::string shapeString;
