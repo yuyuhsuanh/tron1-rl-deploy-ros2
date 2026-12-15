@@ -3,6 +3,8 @@
 // © [2024] LimX Dynamics Technology Co., Ltd. All rights reserved.
 
 #include "robot_hw/HardwareBase.h"
+#include <algorithm>
+#include <thread>
 
 namespace robot_hw {
 
@@ -36,6 +38,14 @@ HardwareBase::HardwareBase(limxsdk::ApiBase* robot) : robot_(robot) {
   robot_->subscribeImuData([this](const limxsdk::ImuDataConstPtr& msg) {
     imuDataBuffer_.writeFromNonRT(*msg);
   });
+
+  // Safety filter parameter, online-tunable: `ros2 param set /joint_cmd_safety_node cmd_scale <value>`.
+  // use_global_arguments(false): keep this name even when the launch file's
+  // `-r __node:=robot_hw_node` remap is in effect, otherwise this node collides
+  // with robot_hw_node (and any other default-NodeOptions node in the process).
+  safetyNode_ = std::make_shared<rclcpp::Node>("joint_cmd_safety_node", rclcpp::NodeOptions().use_global_arguments(false));
+  safetyNode_->declare_parameter<double>("cmd_scale", 0.0);
+  std::thread([this]() { rclcpp::spin(safetyNode_); }).detach();
 }
 
 /**
@@ -150,11 +160,12 @@ hardware_interface::return_type HardwareBase::read(const rclcpp::Time & /*time*/
 hardware_interface::return_type HardwareBase::write(const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/) {
   // Writing commands to robot
   if (can_publish_cmd_) {
+    const double scale = std::clamp(safetyNode_->get_parameter("cmd_scale").as_double(), 0.0, 1.0);
     for (int i = 0; i < robot_->getMotorNumber(); ++i) {
       robotCmd_.q[i] = static_cast<float>(jointData_[i].posDes_);
       robotCmd_.dq[i] = static_cast<float>(jointData_[i].velDes_);
-      robotCmd_.Kp[i] = static_cast<float>(jointData_[i].kp_);
-      robotCmd_.Kd[i] = static_cast<float>(jointData_[i].kd_);
+      robotCmd_.Kp[i] = static_cast<float>(jointData_[i].kp_ * scale);
+      robotCmd_.Kd[i] = static_cast<float>(jointData_[i].kd_ * scale);
       robotCmd_.tau[i] = static_cast<float>(jointData_[i].tau_ff_);
       robotCmd_.mode[i] = static_cast<float>(jointData_[i].mode_);
     }
