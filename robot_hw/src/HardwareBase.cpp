@@ -91,6 +91,30 @@ std::vector<hardware_interface::StateInterface> HardwareBase::export_state_inter
   state_interfaces.emplace_back(
       hardware_interface::StateInterface("imu", "linear_acceleration_z", &imuData_.linear_acceleration_z_));
 
+  // Same IMU doubles again, dot-named: imu_sensor_broadcaster hardcodes
+  // "<sensor_name>/orientation.x" etc. (not configurable), unlike the
+  // underscore names above that the existing controllers' getSensorValue() uses.
+  state_interfaces.emplace_back(
+      hardware_interface::StateInterface("imu", "orientation.x", &imuData_.orientation_x_));
+  state_interfaces.emplace_back(
+      hardware_interface::StateInterface("imu", "orientation.y", &imuData_.orientation_y_));
+  state_interfaces.emplace_back(
+      hardware_interface::StateInterface("imu", "orientation.z", &imuData_.orientation_z_));
+  state_interfaces.emplace_back(
+      hardware_interface::StateInterface("imu", "orientation.w", &imuData_.orientation_w_));
+  state_interfaces.emplace_back(
+      hardware_interface::StateInterface("imu", "angular_velocity.x", &imuData_.angular_velocity_x_));
+  state_interfaces.emplace_back(
+      hardware_interface::StateInterface("imu", "angular_velocity.y", &imuData_.angular_velocity_y_));
+  state_interfaces.emplace_back(
+      hardware_interface::StateInterface("imu", "angular_velocity.z", &imuData_.angular_velocity_z_));
+  state_interfaces.emplace_back(
+      hardware_interface::StateInterface("imu", "linear_acceleration.x", &imuData_.linear_acceleration_x_));
+  state_interfaces.emplace_back(
+      hardware_interface::StateInterface("imu", "linear_acceleration.y", &imuData_.linear_acceleration_y_));
+  state_interfaces.emplace_back(
+      hardware_interface::StateInterface("imu", "linear_acceleration.z", &imuData_.linear_acceleration_z_));
+
   return state_interfaces;
 }
 

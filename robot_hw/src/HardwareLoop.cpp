@@ -101,6 +101,17 @@ HardwareLoop::HardwareLoop(std::unique_ptr<robot_hw::HardwareBase> &hardware, co
         }
       }
     }
+
+    // Always-on broadcasters: load+configure now (independent of whichever RL
+    // controller above is loaded); activation happens in start(), since
+    // switch_controller() needs loopThread_'s update() ticking to complete.
+    if (controller_manager_->load_controller("joint_state_broadcaster", "joint_state_broadcaster/JointStateBroadcaster") == nullptr ||
+        controller_manager_->load_controller("imu_sensor_broadcaster", "imu_sensor_broadcaster/IMUSensorBroadcaster") == nullptr) {
+      RCLCPP_FATAL(rclcpp::get_logger("HardwareLoop"), "Failed to load state broadcasters");
+    } else {
+      controller_manager_->configure_controller("joint_state_broadcaster");
+      controller_manager_->configure_controller("imu_sensor_broadcaster");
+    }
   } catch (const std::exception &e) {
     RCLCPP_FATAL(rclcpp::get_logger("HardwareLoop"), "Failed to load hardware interface: %s", e.what());
     throw e;
@@ -215,6 +226,12 @@ void HardwareLoop::start() {
       update();
     }
   });
+
+  // Activate the broadcasters loaded+configured in the constructor. Needs
+  // loopThread_ above already running update(), or this times out waiting.
+  controller_manager_->switch_controller(
+      {"joint_state_broadcaster", "imu_sensor_broadcaster"}, {},
+      controller_manager_msgs::srv::SwitchController::Request::BEST_EFFORT, true, rclcpp::Duration(3, 0));
 }
 
 /**
@@ -253,7 +270,9 @@ void HardwareLoop::update() {
                 cycle_time_error - cycleThreshold_, elapsedTime_.seconds(), cycleThreshold_);
   }
 
-  rclcpp::Time time = rclcpp::Time(0, 0, controller_manager_->get_node_clock_interface()->get_clock()->get_clock_type());
+  // Real time, not epoch 0: joint_state_broadcaster/imu_sensor_broadcaster stamp
+  // their messages with this. WheelfootController ignores it either way.
+  rclcpp::Time time = controller_manager_->get_node_clock_interface()->get_clock()->now();
   rclcpp::Duration period = rclcpp::Duration::from_seconds(0.01);
 
   // Input: Get the hardware's state

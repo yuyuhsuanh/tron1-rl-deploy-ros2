@@ -1,5 +1,8 @@
-robot_hw_node:
+/**:
   ros__parameters:
     robot_hw:
       loop_frequency: 500.0
       cycle_time_error_threshold: 0.002
+    # Only imu_sensor_broadcaster declares these; every other node ignores them.
+    sensor_name: "imu"
+    frame_id: "imu"
