@@ -1,4 +1,4 @@
-robot_hw_node:
+/**:
   ros__parameters:
     ControllerCfg:
       joint_names_gym:

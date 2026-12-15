@@ -27,7 +27,11 @@ def generate_launch_description():
         Node(
             package='robot_hw',
             executable='pointfoot_node',
-            name='robot_hw_node',
+            # Scoped to the ControllerManager node only (its real name is "controller_manager",
+            # set in HardwareLoop.cpp) instead of name='robot_hw_node', which remapped every
+            # node the process creates (WheelfootController, joint_cmd_safety_node) to the same
+            # name, producing duplicate /robot_hw_node entries in `ros2 node list`.
+            remappings=[('controller_manager:__node', 'robot_hw_node')],
             output='screen',
             arguments=["127.0.0.1"],
             parameters=[
