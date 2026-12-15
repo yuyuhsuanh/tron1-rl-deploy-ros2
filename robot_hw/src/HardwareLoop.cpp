@@ -199,6 +199,11 @@ void HardwareLoop::start() {
   // Print loaded parameters
   RCLCPP_INFO(rclcpp::get_logger("HardwareLoop"), "Loaded parameters - loop_frequency: %f, cycle_time_error_threshold: %f", loopHz_, cycleThreshold_);
 
+  // load_controller() adds each controller's own node to executor_, not to whatever spins
+  // controller_manager_'s node (main() spins that one separately via rclcpp::spin(getNode())).
+  // Without this, loaded controllers' ROS interfaces (e.g. their parameter service) never run.
+  std::thread([this]() { executor_->spin(); }).detach();
+
   // Get current time for use with first update
   lastTime_ = std::chrono::high_resolution_clock::now();
 
