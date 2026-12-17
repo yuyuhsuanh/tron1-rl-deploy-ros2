@@ -94,8 +94,9 @@ protected:
   limxsdk::ApiBase* robot_; ///< Pointer to the robot API base.
   bool can_publish_cmd_{true}; ///< Flag indicating if publishing robot commands is enabled.
 
-  // Only BALANCE needs unscaled leg gains to support the inverted pendulum.
-  double balanceActive_{0.0};
+  // STAND and BALANCE share full leg gains. Both command zero wheel PD.
+  double cmdScale_{0.0};
+  double unscaledPd_{0.0};
   // Tunable online: `ros2 param set /joint_cmd_safety_node cmd_scale <value>`. Runs on its
   // own node/thread so `ros2 param set` actually takes effect (the controller's own node
   // in this process is never spun).

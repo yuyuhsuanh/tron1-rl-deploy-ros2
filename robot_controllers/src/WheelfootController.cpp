@@ -17,7 +17,14 @@ namespace robot_controllers
   controller_interface::InterfaceConfiguration WheelfootController::command_interface_configuration() const
   {
     auto config = ControllerBase::command_interface_configuration();
-    config.names.push_back("locomotion/balance_active");
+    config.names.push_back("locomotion/unscaled_pd");
+    return config;
+  }
+
+  controller_interface::InterfaceConfiguration WheelfootController::state_interface_configuration() const
+  {
+    auto config = ControllerBase::state_interface_configuration();
+    config.names.push_back("locomotion/cmd_scale");
     return config;
   }
 
@@ -79,8 +86,6 @@ namespace robot_controllers
       RCLCPP_INFO(rclcpp::get_logger("WheelfootController"), "starting hybridJointHandle: %f", defaultJointAngles_[i]);
     }
 
-    standPercent_ = 1 / (standDuration_ * loopFrequency_);  // reset: member is never initialized
-
     loopCount_ = 0;
 
     mode_ = Mode::STAND;
@@ -89,25 +94,17 @@ namespace robot_controllers
   void WheelfootController::onUpdate()
   {
     processModeRequest();
-    setJointCommandValue("locomotion", "balance_active", mode_ == Mode::BALANCE ? 1.0 : 0.0);
+    setJointCommandValue("locomotion", "unscaled_pd", mode_ == Mode::WALK ? 0.0 : 1.0);
 
     switch (mode_)
     {
     case Mode::STAND:
-      // NOTE: in isaaclab order 1/5 are abad_R/knee_R, not the hips. Kept on purpose: with free wheels,
-      // the "correct" hip pose (+-0.9) tips the robot over when it gets up from the floor (tested 0/5 vs 5/5).
-      initJointAngles_(1, 0) = -0.9;
-      initJointAngles_(5, 0) = 0.9;
       handleStandMode();
       break;
     case Mode::BALANCE:
-      initJointAngles_(1, 0) = -0.0;
-      initJointAngles_(5, 0) = 0.0;
       handleBalanceMode();
       break;
     case Mode::WALK:
-      initJointAngles_(1, 0) = -0.0;
-      initJointAngles_(5, 0) = 0.0;
       handleWalkMode();
       break;
     }
@@ -117,7 +114,7 @@ namespace robot_controllers
 
   void WheelfootController::onStop()
   {
-    setJointCommandValue("locomotion", "balance_active", 0.0);
+    setJointCommandValue("locomotion", "unscaled_pd", 0.0);
   }
 
   // Handle walking mode
@@ -199,12 +196,15 @@ namespace robot_controllers
   void WheelfootController::handleStandMode()
   {
     int wheel_L_idx = rl_type_ == "isaacgym" ? 3 : 6, wheel_R_idx = 7;
-    if (standPercent_ < 1)
+    const double t = loopCount_ / (standDuration_ * loopFrequency_);
+    if (t < 1.0)
     {
+      // Quintic interpolation starts and ends with zero target velocity and acceleration.
+      const double blend = t * t * t * (10.0 + t * (6.0 * t - 15.0));
       for (size_t i = 0; i < jointNames_.size(); i++)
       {
         if (i != wheel_L_idx && i != wheel_R_idx) { // not wheel
-          double pos_des = defaultJointAngles_[i] * (1 - standPercent_) + initJointAngles_[i] * standPercent_;
+          double pos_des = defaultJointAngles_[i] * (1 - blend) + balanceJointAngles_[i] * blend;
           this->setJointCommandValue(jointNames_[i], "position", pos_des);
           this->setJointCommandValue(jointNames_[i], "velocity", 0);
           // Same leg-lock gains as BALANCE, not controlCfg.stiffness/damping -- this ramp hands
@@ -219,12 +219,11 @@ namespace robot_controllers
           this->setJointCommandValue(jointNames_[i], "position", 0);
           this->setJointCommandValue(jointNames_[i], "velocity", 0);
           this->setJointCommandValue(jointNames_[i], "kp", 0);
-          this->setJointCommandValue(jointNames_[i], "kd", wheelJointDamping_);
+          this->setJointCommandValue(jointNames_[i], "kd", 0);
           this->setJointCommandValue(jointNames_[i], "effort", 0);
           this->setJointCommandValue(jointNames_[i], "mode", 2);
         }
       }
-      standPercent_ += 3 / (standDuration_ * loopFrequency_);
     }
     else
     {
@@ -262,7 +261,7 @@ namespace robot_controllers
     return pitchDeg > fallPitchThresholdDeg_ || rollDeg > fallRollThresholdDeg_;
   }
 
-  // Legs locked at initJointAngles_ (position PD, same gains as STAND/WALK use for legs); wheels
+  // Legs locked at balanceJointAngles_ (same gains as STAND); wheels
   // driven directly by torque from a full-state LQR law (pitch, pitch rate, wheel position and
   // velocity relative to where BALANCE was entered). Velocity-mode PD on the wheels (tried first)
   // adds an inner velocity-tracking lag on top of the pitch dynamics that destabilized every gain
@@ -292,10 +291,11 @@ namespace robot_controllers
     // Combined (both-wheel) torque from LQR state feedback; split evenly per wheel. All terms
     // carry the same sign -- this is not a PD-style "subtract the error" law, it's -Kx for the
     // coupled cart+pendulum state, and the LQR solve is what fixes the actual signs/magnitudes.
-    double uCombined = balanceKpPitch_ * pitch + balanceKdPitch_ * pitchRate
+    double uCombined = balanceKpPitch_ * (pitch - balancePitchReference_) + balanceKdPitch_ * pitchRate
                       + balanceKpPos_ * posError + balanceKdPos_ * vel;
-    const double tauEach = std::isfinite(uCombined)
-        ? std::clamp(uCombined / 2.0, -balanceTorqueLimit_, balanceTorqueLimit_) : 0.0;
+    const double scaledTorque = 0.5 * uCombined * getJointStateValue("locomotion", "cmd_scale");
+    const double tauEach = std::isfinite(scaledTorque)
+        ? std::clamp(scaledTorque, -balanceTorqueLimit_, balanceTorqueLimit_) : 0.0;
 
     for (size_t i = 0; i < jointNames_.size(); i++)
     {
@@ -310,7 +310,7 @@ namespace robot_controllers
       }
       else
       {
-        this->setJointCommandValue(jointNames_[i], "position", initJointAngles_(i, 0));
+        this->setJointCommandValue(jointNames_[i], "position", balanceJointAngles_[i]);
         this->setJointCommandValue(jointNames_[i], "velocity", 0);
         this->setJointCommandValue(jointNames_[i], "kp", legLockStiffness_);
         this->setJointCommandValue(jointNames_[i], "kd", legLockDamping_);
@@ -583,6 +583,12 @@ namespace robot_controllers
       error += declareAndCheckParameter<double>("ControllerCfg.init_state.default_joint_angle.knee_R_Joint", initState["knee_R_Joint"]);
       error += declareAndCheckParameter<double>("ControllerCfg.stand_mode.stand_duration", standDuration_);
       error += declareAndCheckParameter<double>("robot_hw.loop_frequency", loopFrequency_);
+      if (!std::isfinite(standDuration_) || standDuration_ <= 0.0 ||
+          !std::isfinite(loopFrequency_) || loopFrequency_ <= 0.0)
+      {
+        RCLCPP_ERROR(rclcpp::get_logger("WheelfootController"), "Invalid stand duration or loop frequency");
+        return false;
+      }
       error += declareAndCheckParameter<double>("ControllerCfg.control.stiffness", controlCfg.stiffness);
       error += declareAndCheckParameter<double>("ControllerCfg.control.damping", controlCfg.damping);
       error += declareAndCheckParameter<double>("ControllerCfg.control.action_scale_pos", controlCfg.action_scale_pos);
@@ -611,6 +617,14 @@ namespace robot_controllers
       error += declareAndCheckParameter<double>("ControllerCfg.control.wheel_joint_damping", wheelJointDamping_);
       error += declareAndCheckParameter<double>("ControllerCfg.control.wheel_joint_torque_limit", wheelJointTorqueLimit_);
 
+      double pitchReferenceDeg = 0.0;
+      if (declareAndCheckParameter<double>("ControllerCfg.balance_mode.pitch_reference_deg", pitchReferenceDeg)
+          || !std::isfinite(pitchReferenceDeg))
+      {
+        RCLCPP_ERROR(rclcpp::get_logger("WheelfootController"), "Invalid BALANCE pitch reference");
+        return false;
+      }
+      balancePitchReference_ = pitchReferenceDeg * M_PI / 180.0;
       error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.kp_pitch", balanceKpPitch_);
       error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.kd_pitch", balanceKdPitch_);
       error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.kp_pos", balanceKpPos_);
@@ -622,11 +636,24 @@ namespace robot_controllers
       error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.fall_roll_deg", fallRollThresholdDeg_);
 
       error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.wheel_torque_limit", balanceTorqueLimit_);
-      if (!std::isfinite(balanceTorqueLimit_) || balanceTorqueLimit_ < 0.0 ||
+      if (!std::isfinite(balanceTorqueLimit_) || balanceTorqueLimit_ < 0.0 || balanceTorqueLimit_ > 10.0 ||
           !std::isfinite(wheelJointTorqueLimit_) || balanceTorqueLimit_ > wheelJointTorqueLimit_)
       {
         RCLCPP_ERROR(rclcpp::get_logger("WheelfootController"), "Invalid BALANCE wheel torque limit");
         return false;
+      }
+
+      balanceJointAngles_.setZero(jointNames_.size());
+      for (int i : jointPosIdxs_)
+      {
+        double &angle = balanceJointAngles_[i];
+        angle = initState.at(jointNames_[i]);
+        if (declareAndCheckParameter<double>("ControllerCfg.balance_mode.joint_angle." + jointNames_[i], angle)
+            || !std::isfinite(angle))
+        {
+          RCLCPP_ERROR(rclcpp::get_logger("WheelfootController"), "Invalid balance angle for %s", jointNames_[i].c_str());
+          return false;
+        }
       }
 
       // Log the result of parameter fetching

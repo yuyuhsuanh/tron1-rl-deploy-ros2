@@ -4,6 +4,7 @@
 
 #include "robot_hw/HardwareBase.h"
 #include <algorithm>
+#include <cmath>
 #include <thread>
 
 namespace robot_hw {
@@ -115,6 +116,7 @@ std::vector<hardware_interface::StateInterface> HardwareBase::export_state_inter
   state_interfaces.emplace_back(
       hardware_interface::StateInterface("imu", "linear_acceleration.z", &imuData_.linear_acceleration_z_));
 
+  state_interfaces.emplace_back("locomotion", "cmd_scale", &cmdScale_);
   return state_interfaces;
 }
 
@@ -145,7 +147,7 @@ std::vector<hardware_interface::CommandInterface> HardwareBase::export_command_i
         hardware_interface::CommandInterface(info_.joints[i].name, "mode", &jointData_[idx].mode_));
   }
 
-  command_interfaces.emplace_back("locomotion", "balance_active", &balanceActive_);
+  command_interfaces.emplace_back("locomotion", "unscaled_pd", &unscaledPd_);
   return command_interfaces;
 }
 
@@ -159,6 +161,9 @@ std::string HardwareBase::get_name() const {
 }
 
 hardware_interface::return_type HardwareBase::read(const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/) {
+  const double scale = safetyNode_->get_parameter("cmd_scale").as_double();
+  cmdScale_ = std::isfinite(scale) ? std::clamp(scale, 0.0, 1.0) : 0.0;
+
   // Reading robot state
   limxsdk::RobotState robotState = *robotStateBuffer_.readFromRT();
   for (int i = 0; i < robot_->getMotorNumber(); ++i) {
@@ -185,7 +190,7 @@ hardware_interface::return_type HardwareBase::read(const rclcpp::Time & /*time*/
 hardware_interface::return_type HardwareBase::write(const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/) {
   // Writing commands to robot
   if (can_publish_cmd_) {
-    const double scale = balanceActive_ == 1.0 ? 1.0 : std::clamp(safetyNode_->get_parameter("cmd_scale").as_double(), 0.0, 1.0);
+    const double scale = unscaledPd_ == 1.0 ? 1.0 : cmdScale_;
     for (int i = 0; i < robot_->getMotorNumber(); ++i) {
       robotCmd_.q[i] = static_cast<float>(jointData_[i].posDes_);
       robotCmd_.dq[i] = static_cast<float>(jointData_[i].velDes_);

@@ -23,6 +23,7 @@ class CONTROLLER_INTERFACE_PUBLIC WheelfootController : public robot_controllers
 public:
   WheelfootController();
 
+  controller_interface::InterfaceConfiguration state_interface_configuration() const override;
   controller_interface::InterfaceConfiguration command_interface_configuration() const override;
   bool onInit() override;
   void onUpdate() override;
@@ -55,7 +56,7 @@ private:
   // Handle stand mode
   void handleStandMode();
 
-  // Handle balance mode: legs locked at initJointAngles_, wheels PD on pitch + wheel position
+  // Handle balance mode: legs locked at balanceJointAngles_, wheels LQR on pitch + wheel position
   void handleBalanceMode();
 
   // Pitch/roll angle and pitch rate of the base, same convention as computeObservation()'s IMU math
@@ -136,13 +137,13 @@ private:
   int encoderInputSize_, encoderOutputSize_; // Input and output size of encoder
 
   vector_t defaultJointAngles_; // Default joint angles
-  vector_t initJointAngles_;    // Initial joint angles in standard standing pose
+  vector_t initJointAngles_;    // RL observation and action reference
+  vector_t balanceJointAngles_;
   std::vector<tensor_element_t> encoderOut_;  // Encoder
   
   double gait_index_{0.0};
   bool isfirstRecObs_{true};
 
-  double standPercent_;       // Standing percent
   double standDuration_;      // Standing duration
 
   // Declaration of the subscription to the geometry_msgs::msg::Twist topic.
@@ -153,9 +154,10 @@ private:
   std::vector<int> jointPosIdxs_;
 
   // Balance mode gains (pitch PD + wheel position/velocity PD) and the admission rule for WALK.
-  double balanceTorqueLimit_{5.0};
+  double balanceTorqueLimit_{10.0};
+  double balancePitchReference_{0.0};  // radians
   double balanceKpPitch_{20.0}, balanceKdPitch_{2.0}, balanceKpPos_{5.0}, balanceKdPos_{2.0};
-  // Leg-lock gains used by STAND and BALANCE (legs held rigidly at initJointAngles_).
+  // Leg-lock gains used by STAND and BALANCE.
   // Separate from controlCfg.stiffness/damping, which WALK's RL-policy action clamp also
   // depends on -- the default 42/2.5 there is soft enough that the stance visibly sags
   // under the wheels' balance torque, feeding a disturbance the balance law never sees.
