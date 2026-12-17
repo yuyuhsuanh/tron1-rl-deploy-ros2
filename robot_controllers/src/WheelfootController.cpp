@@ -64,13 +64,9 @@ namespace robot_controllers
                                        { rclcpp::spin(cmd_vel_node_); });
     cmd_vel_node_spin_thid.detach();
 
-    // Service for switching between BALANCE and WALK (see docs/superpowers/specs/
-    // 2026-12-16-balance-walk-switch-interface-design.md). Own node/thread, same pattern as
-    // cmd_vel_node_ above, so the service exists as soon as the controller is configured.
     locomotion_mode_node_ = std::make_shared<rclcpp::Node>("locomotion_mode_node");
-    set_locomotion_enabled_srv_ = locomotion_mode_node_->create_service<std_srvs::srv::SetBool>(
-        "/set_locomotion_enabled",
-        std::bind(&WheelfootController::setLocomotionEnabledCallback, this, std::placeholders::_1, std::placeholders::_2));
+    set_mode_srv_ = locomotion_mode_node_->create_service<SetMode>(
+        "/set_mode", std::bind(&WheelfootController::setModeCallback, this, std::placeholders::_1, std::placeholders::_2));
     std::thread locomotion_mode_node_spin_thid([this]()
                                                 { rclcpp::spin(locomotion_mode_node_); });
     locomotion_mode_node_spin_thid.detach();
@@ -196,38 +192,31 @@ namespace robot_controllers
   void WheelfootController::handleStandMode()
   {
     int wheel_L_idx = rl_type_ == "isaacgym" ? 3 : 6, wheel_R_idx = 7;
-    const double t = loopCount_ / (standDuration_ * loopFrequency_);
-    if (t < 1.0)
+    const double t = std::min(1.0, loopCount_ / (standDuration_ * loopFrequency_));
+    // Quintic interpolation starts and ends with zero target velocity and acceleration.
+    const double blend = t * t * t * (10.0 + t * (6.0 * t - 15.0));
+    for (size_t i = 0; i < jointNames_.size(); i++)
     {
-      // Quintic interpolation starts and ends with zero target velocity and acceleration.
-      const double blend = t * t * t * (10.0 + t * (6.0 * t - 15.0));
-      for (size_t i = 0; i < jointNames_.size(); i++)
-      {
-        if (i != wheel_L_idx && i != wheel_R_idx) { // not wheel
-          double pos_des = defaultJointAngles_[i] * (1 - blend) + balanceJointAngles_[i] * blend;
-          this->setJointCommandValue(jointNames_[i], "position", pos_des);
-          this->setJointCommandValue(jointNames_[i], "velocity", 0);
-          // Same leg-lock gains as BALANCE, not controlCfg.stiffness/damping -- this ramp hands
-          // straight off into BALANCE, so the stance should already be rigid at that gain by then.
-          this->setJointCommandValue(jointNames_[i], "kp", legLockStiffness_);
-          this->setJointCommandValue(jointNames_[i], "kd", legLockDamping_);
-          this->setJointCommandValue(jointNames_[i], "effort", 0);
-          this->setJointCommandValue(jointNames_[i], "mode", 2);
-        }
-        else
-        {
-          this->setJointCommandValue(jointNames_[i], "position", 0);
-          this->setJointCommandValue(jointNames_[i], "velocity", 0);
-          this->setJointCommandValue(jointNames_[i], "kp", 0);
-          this->setJointCommandValue(jointNames_[i], "kd", 0);
-          this->setJointCommandValue(jointNames_[i], "effort", 0);
-          this->setJointCommandValue(jointNames_[i], "mode", 2);
-        }
+      if (i != wheel_L_idx && i != wheel_R_idx) { // not wheel
+        double pos_des = defaultJointAngles_[i] * (1 - blend) + balanceJointAngles_[i] * blend;
+        this->setJointCommandValue(jointNames_[i], "position", pos_des);
+        this->setJointCommandValue(jointNames_[i], "velocity", 0);
+        // Same leg-lock gains as BALANCE, not controlCfg.stiffness/damping -- this ramp hands
+        // straight off into BALANCE, so the stance should already be rigid at that gain by then.
+        this->setJointCommandValue(jointNames_[i], "kp", legLockStiffness_);
+        this->setJointCommandValue(jointNames_[i], "kd", legLockDamping_);
+        this->setJointCommandValue(jointNames_[i], "effort", 0);
+        this->setJointCommandValue(jointNames_[i], "mode", 2);
       }
-    }
-    else
-    {
-      setMode(Mode::BALANCE);
+      else
+      {
+        this->setJointCommandValue(jointNames_[i], "position", 0);
+        this->setJointCommandValue(jointNames_[i], "velocity", 0);
+        this->setJointCommandValue(jointNames_[i], "kp", 0);
+        this->setJointCommandValue(jointNames_[i], "kd", 0);
+        this->setJointCommandValue(jointNames_[i], "effort", 0);
+        this->setJointCommandValue(jointNames_[i], "mode", 2);
+      }
     }
   }
 
@@ -352,104 +341,76 @@ namespace robot_controllers
     mode_ = newMode;
   }
 
-  // Runs once per control cycle. Evaluates at most one pending /set_locomotion_enabled request
-  // against the current mode_/balance timer and posts the result for the service thread to pick
-  // up. Rules: see docs/superpowers/specs/2026-12-16-balance-walk-switch-interface-design.md.
   void WheelfootController::processModeRequest()
   {
-    uint64_t seq = requestSeq_.load();
-    if (seq == resultSeq_.load())
-    {
-      return; // nothing new since the last request we answered
-    }
+    int target = pendingMode_.load();
+    if (target < 0 || !pendingMode_.compare_exchange_strong(target, PROCESSING))
+      return;
 
-    bool wantWalk = requestWantWalk_.load();
-    bool success = false;
-    int reasonCode = 0;
-    double elapsed = 0.0;
-
-    if (wantWalk)
+    resultError_ = nullptr;
+    if (target > SetMode::Request::WALK)
+      resultError_ = "Unknown mode";
+    else if (target != static_cast<int>(mode_))
     {
-      if (mode_ == Mode::WALK)
+      const Mode next = static_cast<Mode>(target);
+      if (mode_ != Mode::BALANCE && next != Mode::BALANCE)
+        resultError_ = "Transition requires BALANCE";
+      else if (mode_ == Mode::STAND && loopCount_ < standDuration_ * loopFrequency_)
+        resultError_ = "STAND ramp still in progress";
+      else if (next == Mode::WALK)
       {
-        success = true;
+        resultElapsed_ = static_cast<double>(loopCount_ - balanceEnteredLoopCount_) / loopFrequency_;
+        if (resultElapsed_ < minBalanceDuration_)
+          resultError_ = "BALANCE hold too short";
       }
-      else if (mode_ == Mode::STAND)
-      {
-        reasonCode = 1;
-      }
-      else // BALANCE
-      {
-        elapsed = static_cast<double>(loopCount_ - balanceEnteredLoopCount_) / loopFrequency_;
-        if (elapsed >= minBalanceDuration_)
-        {
-          setMode(Mode::WALK);
-          success = true;
-        }
-        else
-        {
-          reasonCode = 2;
-        }
-      }
+      if (!resultError_)
+        setMode(next);
     }
-    else // want BALANCE
-    {
-      if (mode_ == Mode::WALK)
-      {
-        setMode(Mode::BALANCE);
-        success = true;
-      }
-      else if (mode_ == Mode::BALANCE)
-      {
-        success = true;
-      }
-      else
-      {
-        reasonCode = 1;
-      }
-    }
-
-    resultElapsed_.store(elapsed);
-    resultReasonCode_.store(reasonCode);
-    resultSuccess_.store(success);
-    resultSeq_.store(seq);
+    resultMode_ = mode_;
+    pendingMode_.store(IDLE);
   }
 
-  void WheelfootController::setLocomotionEnabledCallback(
-      const std::shared_ptr<std_srvs::srv::SetBool::Request> request,
-      std::shared_ptr<std_srvs::srv::SetBool::Response> response)
+  void WheelfootController::setModeCallback(
+      const std::shared_ptr<SetMode::Request> request,
+      std::shared_ptr<SetMode::Response> response)
   {
-    requestWantWalk_.store(request->data);
-    uint64_t seq = requestSeq_.fetch_add(1) + 1;
-
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-    while (resultSeq_.load() != seq)
+    response->current_mode = SetMode::Response::UNKNOWN;
+    int expected = IDLE;
+    if (!pendingMode_.compare_exchange_strong(expected, request->mode))
+    {
+      response->message = "Previous mode request still processing";
+      return;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (pendingMode_.load() != IDLE)
     {
       if (std::chrono::steady_clock::now() > deadline)
       {
-        response->success = false;
-        response->message = "Controller not active";
-        return;
+        // Cancel unclaimed requests so activation cannot replay an expired command.
+        expected = request->mode;
+        if (pendingMode_.compare_exchange_strong(expected, IDLE))
+        {
+          response->message = "Controller did not respond, request cancelled";
+          return;
+        }
+        if (expected == PROCESSING)
+        {
+          response->message = "Mode change in progress, outcome unknown";
+          return;
+        }
+        break;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    response->success = resultSuccess_.load();
-    switch (resultReasonCode_.load())
-    {
-    case 1:
-      response->message = "Still in STAND, not yet in BALANCE";
-      break;
-    case 2:
+    response->current_mode = static_cast<uint8_t>(resultMode_);
+    response->success = resultError_ == nullptr;
+    response->message = resultError_ ? resultError_ : "OK";
+    if (!response->success && request->mode == SetMode::Request::WALK && resultMode_ == Mode::BALANCE)
     {
       char buf[96];
-      snprintf(buf, sizeof(buf), "Balance held for %.1fs, need %.1fs", resultElapsed_.load(), minBalanceDuration_);
+      snprintf(buf, sizeof(buf), "Balance held for %.1fs, need %.1fs", resultElapsed_, minBalanceDuration_);
       response->message = buf;
-      break;
-    }
-    default:
-      response->message = response->success ? "OK" : "";
-      break;
     }
   }
 

@@ -131,3 +131,48 @@ You can create an RL deployment development workspace by following these steps:
   ```
   ![](doc/simulator.gif)
 
+
+## WF_TRON1A manual mode selection
+
+Build from the workspace root and source the overlay in each terminal.
+
+```bash
+colcon build --packages-select robot_interfaces robot_controllers robot_hw
+source install/setup.bash
+ros2 interface show robot_interfaces/srv/SetMode
+```
+
+The controller starts in STAND. After the one-second ramp, the legs hold the
+configured pose and both wheels remain unpowered until a mode request.
+Keep the robot supported. The following commands are individual examples.
+Choose the next adjacent mode only when ready.
+
+| Target | Command |
+| --- | --- |
+| STAND | `ros2 service call /set_mode robot_interfaces/srv/SetMode "{mode: 0}"` |
+| BALANCE | `ros2 service call /set_mode robot_interfaces/srv/SetMode "{mode: 1}"` |
+| WALK | `ros2 service call /set_mode robot_interfaces/srv/SetMode "{mode: 2}"` |
+
+Only STAND ↔ BALANCE ↔ WALK transitions are allowed. Repeating the current
+mode succeeds without resetting timers or wheel references. Returning to
+STAND immediately removes wheel torque and holds the pose without replaying
+the ramp. Support the robot before requesting STAND.
+
+In BALANCE, `cmd_scale` starts at zero on a fresh process and persists across
+mode changes. Check it with `ros2 param get /joint_cmd_safety_node cmd_scale`.
+Set it with `ros2 param set /joint_cmd_safety_node cmd_scale 1.0` for full
+wheel feedback. Verify stability before WALK. The five-second BALANCE timer
+still runs at zero scale and resets on a detected fall.
+
+Check `success`, `current_mode` and `message` after each call. A value of 255
+means the mode could not be confirmed. The former SetBool service is removed.
+
+### Local mode regression check
+
+Use two terminals with the workspace sourced. In both, run
+`export ROS_DOMAIN_ID=73 ROS_LOCALHOST_ONLY=1 ROBOT_TYPE=WF_TRON1A RL_TYPE=isaaclab`.
+Use this domain exclusively for the test. Leave the real robot disconnected.
+Launch `ros2 launch robot_hw pointfoot_hw_mujoco.launch.py` in the first
+terminal and immediately run `python3 src/tron1-rl-deploy-ros2/robot_controllers/test/check_set_mode.py`
+in the second, before automatic activation at six seconds. The test checks
+the ROS service without running simulator.py. Stop the launch after the test.

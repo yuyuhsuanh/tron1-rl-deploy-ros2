@@ -11,7 +11,7 @@
 #include <Eigen/Geometry>
 #include "rclcpp/rclcpp.hpp"
 #include "geometry_msgs/msg/twist.hpp"
-#include "std_srvs/srv/set_bool.hpp"
+#include "robot_interfaces/srv/set_mode.hpp"
 #include "robot_controllers/ControllerBase.h"
 #include "limxsdk/pointfoot.h"
 
@@ -30,11 +30,11 @@ public:
   void onStart() override;
   void onStop() override;
 
-  // Enumeration for controller modes
+  using SetMode = robot_interfaces::srv::SetMode;
   enum class Mode : uint8_t {
-    STAND,    // Stand mode: one-shot open-loop ramp to standing pose
-    BALANCE,  // Balance mode: legs locked, wheels close the loop on pitch
-    WALK,     // Walk mode
+    STAND = SetMode::Request::STAND,
+    BALANCE = SetMode::Request::BALANCE,
+    WALK = SetMode::Request::WALK,
   };
 
 private:
@@ -65,20 +65,11 @@ private:
   // Real fall check from IMU pitch/roll, not a timer: true once either exceeds its threshold.
   bool isFallen(double pitch, double roll);
 
-  // Switches mode_, logging the transition and doing any entry bookkeeping (e.g. resetting the
-  // balance timer/wheel baseline when entering BALANCE). See docs/superpowers/specs/
-  // 2026-12-16-balance-walk-switch-interface-design.md
   void setMode(Mode newMode);
   static const char *modeName(Mode m);
-
-  // Processes a pending /set_locomotion_enabled request (if any) against the rules in the design
-  // doc above, writing the result the service callback is polling for. Called once per onUpdate().
   void processModeRequest();
-
-  // Service callback for /set_locomotion_enabled (std_srvs/SetBool). Runs on locomotion_mode_node_'s
-  // thread, not the realtime control loop; see processModeRequest() for the handshake.
-  void setLocomotionEnabledCallback(const std::shared_ptr<std_srvs::srv::SetBool::Request> request,
-                                     std::shared_ptr<std_srvs::srv::SetBool::Response> response);
+  void setModeCallback(const std::shared_ptr<SetMode::Request> request,
+                       std::shared_ptr<SetMode::Response> response);
 
   // Compute encoder for the controller
   void computeEncoder();
@@ -170,19 +161,14 @@ private:
   // time-since-last-fall, not time-since-mode-entry.
   double fallPitchThresholdDeg_{25.0}, fallRollThresholdDeg_{25.0};
 
-  // /set_locomotion_enabled (std_srvs/SetBool) and its cross-thread request/result handshake.
-  // The service thread posts a request and polls for a matching result; onUpdate() (the realtime
-  // loop) is the only writer of mode_/balanceEnteredLoopCount_ and is what actually decides the
-  // outcome, once per cycle, in processModeRequest(). See docs/superpowers/specs/
-  // 2026-12-16-balance-walk-switch-interface-design.md for the full contract.
-  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr set_locomotion_enabled_srv_;
+  rclcpp::Service<SetMode>::SharedPtr set_mode_srv_;
   std::shared_ptr<rclcpp::Node> locomotion_mode_node_;
-  std::atomic<uint64_t> requestSeq_{0};
-  std::atomic<bool> requestWantWalk_{false};
-  std::atomic<uint64_t> resultSeq_{0};
-  std::atomic<bool> resultSuccess_{false};
-  std::atomic<int> resultReasonCode_{0};    // 0=none, 1=still in STAND, 2=balance not held long enough
-  std::atomic<double> resultElapsed_{0.0};
+  // The single service thread posts a uint8 target. The control loop publishes results via IDLE.
+  static constexpr int IDLE = -1, PROCESSING = -2;
+  std::atomic<int> pendingMode_{IDLE};
+  Mode resultMode_{Mode::STAND};
+  const char *resultError_{nullptr};
+  double resultElapsed_{0.0};
 };
 
 } // namespace robot_controllers

@@ -15,7 +15,7 @@
     <depend>rclcpp_lifecycle</depend>
     <depend>urdf</depend>
     <depend>geometry_msgs</depend>
-    <depend>std_srvs</depend>
+    <depend>robot_interfaces</depend>
     <build_depend>eigen</build_depend>
     <depend>limxsdk_lowlevel</depend>
     <export>

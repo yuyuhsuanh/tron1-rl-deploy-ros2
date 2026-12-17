@@ -1,5 +1,7 @@
 # BALANCE/WALK mode switch — interface design
 
+> Historical design. The manual STAND ↔ BALANCE ↔ WALK service and current operating instructions are in the [README](../../../README.md#wf_tron1a-manual-mode-selection).
+
 Status: implemented in `WheelfootController` (WF_TRON1A), tuned and validated
 in the mujoco sim for the "held upright, then released" scenario (no
 floor-recovery): entering `BALANCE` from a clean, near-upright, near-still

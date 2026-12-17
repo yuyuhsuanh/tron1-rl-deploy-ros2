@@ -46,8 +46,6 @@ def generate_launch_description():
                 },
                 robot_controllers_pointfoot_params_file,
                 robot_controllers_file,
-                # Compensate for leg deflection under gravity in the wheel model.
-                *([{"ControllerCfg.balance_mode.leg_stiffness": 220.0}] if robot_type == "WF_TRON1A" else []),
                 robot_hw_joystick_file,
                 robot_hw_file,
             ],

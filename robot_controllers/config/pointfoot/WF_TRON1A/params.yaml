@@ -98,8 +98,8 @@
         # the legs visibly sagged/buckled under the wheels' balance torque (base height dropped
         # ~17cm in 0.3s for a lean of only ~10deg -- geometry alone predicts <1cm), feeding the
         # wheel-balance law a disturbance the rigid-pendulum LQR model never accounted for.
-        leg_stiffness: 150.0
-        leg_damping: 10.0
+        leg_stiffness: 100.0
+        leg_damping: 5.0
         # Real fall check from IMU pitch/roll (degrees), not just a timer: any cycle past either
         # threshold resets the min_balance_duration clock, so WALK can't be unlocked on a hold
         # window that actually included a fall.
