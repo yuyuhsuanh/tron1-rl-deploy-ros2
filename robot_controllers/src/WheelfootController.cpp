@@ -5,11 +5,20 @@
 #include "robot_controllers/WheelfootController.h"
 
 #include "controller_interface/helpers.hpp"
+#include <algorithm>
+#include <cmath>
 
 namespace robot_controllers
 {
   WheelfootController::WheelfootController()
   {
+  }
+
+  controller_interface::InterfaceConfiguration WheelfootController::command_interface_configuration() const
+  {
+    auto config = ControllerBase::command_interface_configuration();
+    config.names.push_back("locomotion/balance_active");
+    return config;
   }
 
   bool WheelfootController::onInit()
@@ -48,6 +57,17 @@ namespace robot_controllers
                                        { rclcpp::spin(cmd_vel_node_); });
     cmd_vel_node_spin_thid.detach();
 
+    // Service for switching between BALANCE and WALK (see docs/superpowers/specs/
+    // 2026-12-16-balance-walk-switch-interface-design.md). Own node/thread, same pattern as
+    // cmd_vel_node_ above, so the service exists as soon as the controller is configured.
+    locomotion_mode_node_ = std::make_shared<rclcpp::Node>("locomotion_mode_node");
+    set_locomotion_enabled_srv_ = locomotion_mode_node_->create_service<std_srvs::srv::SetBool>(
+        "/set_locomotion_enabled",
+        std::bind(&WheelfootController::setLocomotionEnabledCallback, this, std::placeholders::_1, std::placeholders::_2));
+    std::thread locomotion_mode_node_spin_thid([this]()
+                                                { rclcpp::spin(locomotion_mode_node_); });
+    locomotion_mode_node_spin_thid.detach();
+
     return true;
   }
 
@@ -68,6 +88,9 @@ namespace robot_controllers
 
   void WheelfootController::onUpdate()
   {
+    processModeRequest();
+    setJointCommandValue("locomotion", "balance_active", mode_ == Mode::BALANCE ? 1.0 : 0.0);
+
     switch (mode_)
     {
     case Mode::STAND:
@@ -76,6 +99,11 @@ namespace robot_controllers
       initJointAngles_(1, 0) = -0.9;
       initJointAngles_(5, 0) = 0.9;
       handleStandMode();
+      break;
+    case Mode::BALANCE:
+      initJointAngles_(1, 0) = -0.0;
+      initJointAngles_(5, 0) = 0.0;
+      handleBalanceMode();
       break;
     case Mode::WALK:
       initJointAngles_(1, 0) = -0.0;
@@ -89,6 +117,7 @@ namespace robot_controllers
 
   void WheelfootController::onStop()
   {
+    setJointCommandValue("locomotion", "balance_active", 0.0);
   }
 
   // Handle walking mode
@@ -178,8 +207,10 @@ namespace robot_controllers
           double pos_des = defaultJointAngles_[i] * (1 - standPercent_) + initJointAngles_[i] * standPercent_;
           this->setJointCommandValue(jointNames_[i], "position", pos_des);
           this->setJointCommandValue(jointNames_[i], "velocity", 0);
-          this->setJointCommandValue(jointNames_[i], "kp", robotCfg_.controlCfg.stiffness);
-          this->setJointCommandValue(jointNames_[i], "kd", robotCfg_.controlCfg.damping);
+          // Same leg-lock gains as BALANCE, not controlCfg.stiffness/damping -- this ramp hands
+          // straight off into BALANCE, so the stance should already be rigid at that gain by then.
+          this->setJointCommandValue(jointNames_[i], "kp", legLockStiffness_);
+          this->setJointCommandValue(jointNames_[i], "kd", legLockDamping_);
           this->setJointCommandValue(jointNames_[i], "effort", 0);
           this->setJointCommandValue(jointNames_[i], "mode", 2);
         }
@@ -197,7 +228,228 @@ namespace robot_controllers
     }
     else
     {
-      mode_ = Mode::WALK;
+      setMode(Mode::BALANCE);
+    }
+  }
+
+  // Pitch angle and pitch rate of the base, same IMU math as computeObservation() but without the
+  // RL observation bookkeeping (history buffer, gait clock, etc.) balance mode doesn't need.
+  void WheelfootController::computeBasePitchAndRate(double &pitch, double &pitchRate, double &roll)
+  {
+    Eigen::Quaterniond q_wi;
+    q_wi.coeffs()(0) = this->getSensorValue("imu", "orientation_x");
+    q_wi.coeffs()(1) = this->getSensorValue("imu", "orientation_y");
+    q_wi.coeffs()(2) = this->getSensorValue("imu", "orientation_z");
+    q_wi.coeffs()(3) = this->getSensorValue("imu", "orientation_w");
+    vector3_t zyx = quatToZyx(q_wi);
+    pitch = zyx(1);
+    roll = zyx(2);
+
+    vector3_t baseAngVel(this->getSensorValue("imu", "angular_velocity_x"),
+                         this->getSensorValue("imu", "angular_velocity_y"),
+                         this->getSensorValue("imu", "angular_velocity_z"));
+    vector3_t _zyx(imuOrientationOffset_[0], imuOrientationOffset_[1], imuOrientationOffset_[2]);
+    matrix_t rot = getRotationMatrixFromZyxEulerAngles(_zyx);
+    baseAngVel = rot * baseAngVel;
+    pitchRate = baseAngVel(1);
+  }
+
+  // Real fall check, not a timer: BALANCE only counts as "held" while this is false.
+  bool WheelfootController::isFallen(double pitch, double roll)
+  {
+    double pitchDeg = std::abs(pitch) * 180.0 / M_PI;
+    double rollDeg = std::abs(roll) * 180.0 / M_PI;
+    return pitchDeg > fallPitchThresholdDeg_ || rollDeg > fallRollThresholdDeg_;
+  }
+
+  // Legs locked at initJointAngles_ (position PD, same gains as STAND/WALK use for legs); wheels
+  // driven directly by torque from a full-state LQR law (pitch, pitch rate, wheel position and
+  // velocity relative to where BALANCE was entered). Velocity-mode PD on the wheels (tried first)
+  // adds an inner velocity-tracking lag on top of the pitch dynamics that destabilized every gain
+  // tried in sim; commanding effort directly removes that lag. See design doc for the linearized
+  // model this is derived from.
+  void WheelfootController::handleBalanceMode()
+  {
+    double pitch, pitchRate, roll;
+    computeBasePitchAndRate(pitch, pitchRate, roll);
+
+    // A fall anywhere during the hold restarts the clock -- min_balance_duration otherwise is
+    // just a timer with no idea whether the robot was actually upright for that stretch.
+    if (isFallen(pitch, roll))
+    {
+      balanceEnteredLoopCount_ = loopCount_;
+    }
+
+    int wheel_L_idx = rl_type_ == "isaacgym" ? 3 : 6, wheel_R_idx = 7;
+    double wheelPosL = this->getJointStateValue(jointNames_[wheel_L_idx], "position");
+    double wheelPosR = this->getJointStateValue(jointNames_[wheel_R_idx], "position");
+    double wheelVelL = this->getJointStateValue(jointNames_[wheel_L_idx], "velocity");
+    double wheelVelR = this->getJointStateValue(jointNames_[wheel_R_idx], "velocity");
+
+    double posError = 0.5 * ((wheelPosL - balanceEnteredWheelPosL_) + (wheelPosR - balanceEnteredWheelPosR_));
+    double vel = 0.5 * (wheelVelL + wheelVelR);
+
+    // Combined (both-wheel) torque from LQR state feedback; split evenly per wheel. All terms
+    // carry the same sign -- this is not a PD-style "subtract the error" law, it's -Kx for the
+    // coupled cart+pendulum state, and the LQR solve is what fixes the actual signs/magnitudes.
+    double uCombined = balanceKpPitch_ * pitch + balanceKdPitch_ * pitchRate
+                      + balanceKpPos_ * posError + balanceKdPos_ * vel;
+    const double tauEach = std::isfinite(uCombined)
+        ? std::clamp(uCombined / 2.0, -balanceTorqueLimit_, balanceTorqueLimit_) : 0.0;
+
+    for (size_t i = 0; i < jointNames_.size(); i++)
+    {
+      if ((int)i == wheel_L_idx || (int)i == wheel_R_idx)
+      {
+        this->setJointCommandValue(jointNames_[i], "position", 0);
+        this->setJointCommandValue(jointNames_[i], "velocity", 0);
+        this->setJointCommandValue(jointNames_[i], "kp", 0);
+        this->setJointCommandValue(jointNames_[i], "kd", 0);
+        this->setJointCommandValue(jointNames_[i], "effort", tauEach);
+        this->setJointCommandValue(jointNames_[i], "mode", 2);
+      }
+      else
+      {
+        this->setJointCommandValue(jointNames_[i], "position", initJointAngles_(i, 0));
+        this->setJointCommandValue(jointNames_[i], "velocity", 0);
+        this->setJointCommandValue(jointNames_[i], "kp", legLockStiffness_);
+        this->setJointCommandValue(jointNames_[i], "kd", legLockDamping_);
+        this->setJointCommandValue(jointNames_[i], "effort", 0);
+        this->setJointCommandValue(jointNames_[i], "mode", 2);
+      }
+    }
+
+    // Tuning telemetry, ~2 Hz at the usual 500 Hz loop.
+    if (loopCount_ % 250 == 0)
+    {
+      RCLCPP_INFO(rclcpp::get_logger("WheelfootController"),
+                  "BALANCE pitch=%.2fdeg roll=%.2fdeg rate=%.2f posErr=%.3f vel=%.3f tau_each=%.3f fallen=%d",
+                  pitch * 180.0 / M_PI, roll * 180.0 / M_PI, pitchRate, posError, vel, tauEach, isFallen(pitch, roll));
+    }
+  }
+
+  const char *WheelfootController::modeName(Mode m)
+  {
+    switch (m)
+    {
+    case Mode::STAND: return "STAND";
+    case Mode::BALANCE: return "BALANCE";
+    case Mode::WALK: return "WALK";
+    }
+    return "?";
+  }
+
+  void WheelfootController::setMode(Mode newMode)
+  {
+    RCLCPP_INFO(rclcpp::get_logger("WheelfootController"), "mode changed: %s -> %s", modeName(mode_), modeName(newMode));
+    if (newMode == Mode::BALANCE)
+    {
+      balanceEnteredLoopCount_ = loopCount_;
+      int wheel_L_idx = rl_type_ == "isaacgym" ? 3 : 6, wheel_R_idx = 7;
+      balanceEnteredWheelPosL_ = this->getJointStateValue(jointNames_[wheel_L_idx], "position");
+      balanceEnteredWheelPosR_ = this->getJointStateValue(jointNames_[wheel_R_idx], "position");
+    }
+    mode_ = newMode;
+  }
+
+  // Runs once per control cycle. Evaluates at most one pending /set_locomotion_enabled request
+  // against the current mode_/balance timer and posts the result for the service thread to pick
+  // up. Rules: see docs/superpowers/specs/2026-12-16-balance-walk-switch-interface-design.md.
+  void WheelfootController::processModeRequest()
+  {
+    uint64_t seq = requestSeq_.load();
+    if (seq == resultSeq_.load())
+    {
+      return; // nothing new since the last request we answered
+    }
+
+    bool wantWalk = requestWantWalk_.load();
+    bool success = false;
+    int reasonCode = 0;
+    double elapsed = 0.0;
+
+    if (wantWalk)
+    {
+      if (mode_ == Mode::WALK)
+      {
+        success = true;
+      }
+      else if (mode_ == Mode::STAND)
+      {
+        reasonCode = 1;
+      }
+      else // BALANCE
+      {
+        elapsed = static_cast<double>(loopCount_ - balanceEnteredLoopCount_) / loopFrequency_;
+        if (elapsed >= minBalanceDuration_)
+        {
+          setMode(Mode::WALK);
+          success = true;
+        }
+        else
+        {
+          reasonCode = 2;
+        }
+      }
+    }
+    else // want BALANCE
+    {
+      if (mode_ == Mode::WALK)
+      {
+        setMode(Mode::BALANCE);
+        success = true;
+      }
+      else if (mode_ == Mode::BALANCE)
+      {
+        success = true;
+      }
+      else
+      {
+        reasonCode = 1;
+      }
+    }
+
+    resultElapsed_.store(elapsed);
+    resultReasonCode_.store(reasonCode);
+    resultSuccess_.store(success);
+    resultSeq_.store(seq);
+  }
+
+  void WheelfootController::setLocomotionEnabledCallback(
+      const std::shared_ptr<std_srvs::srv::SetBool::Request> request,
+      std::shared_ptr<std_srvs::srv::SetBool::Response> response)
+  {
+    requestWantWalk_.store(request->data);
+    uint64_t seq = requestSeq_.fetch_add(1) + 1;
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (resultSeq_.load() != seq)
+    {
+      if (std::chrono::steady_clock::now() > deadline)
+      {
+        response->success = false;
+        response->message = "Controller not active";
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    response->success = resultSuccess_.load();
+    switch (resultReasonCode_.load())
+    {
+    case 1:
+      response->message = "Still in STAND, not yet in BALANCE";
+      break;
+    case 2:
+    {
+      char buf[96];
+      snprintf(buf, sizeof(buf), "Balance held for %.1fs, need %.1fs", resultElapsed_.load(), minBalanceDuration_);
+      response->message = buf;
+      break;
+    }
+    default:
+      response->message = response->success ? "OK" : "";
+      break;
     }
   }
 
@@ -358,6 +610,24 @@ namespace robot_controllers
       error += declareAndCheckParameter<double>("ControllerCfg.init_state.default_joint_angle.wheel_L_Joint", initState["wheel_L_Joint"]);
       error += declareAndCheckParameter<double>("ControllerCfg.control.wheel_joint_damping", wheelJointDamping_);
       error += declareAndCheckParameter<double>("ControllerCfg.control.wheel_joint_torque_limit", wheelJointTorqueLimit_);
+
+      error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.kp_pitch", balanceKpPitch_);
+      error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.kd_pitch", balanceKdPitch_);
+      error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.kp_pos", balanceKpPos_);
+      error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.kd_pos", balanceKdPos_);
+      error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.min_balance_duration", minBalanceDuration_);
+      error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.leg_stiffness", legLockStiffness_);
+      error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.leg_damping", legLockDamping_);
+      error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.fall_pitch_deg", fallPitchThresholdDeg_);
+      error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.fall_roll_deg", fallRollThresholdDeg_);
+
+      error += declareAndCheckParameter<double>("ControllerCfg.balance_mode.wheel_torque_limit", balanceTorqueLimit_);
+      if (!std::isfinite(balanceTorqueLimit_) || balanceTorqueLimit_ < 0.0 ||
+          !std::isfinite(wheelJointTorqueLimit_) || balanceTorqueLimit_ > wheelJointTorqueLimit_)
+      {
+        RCLCPP_ERROR(rclcpp::get_logger("WheelfootController"), "Invalid BALANCE wheel torque limit");
+        return false;
+      }
 
       // Log the result of parameter fetching
       if (error != 0)

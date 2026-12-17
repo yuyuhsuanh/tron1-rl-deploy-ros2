@@ -6,10 +6,12 @@
 #define _LIMX_POINTFOOT_CONTROLLER_H_
 
 #include <onnxruntime_cxx_api.h>
+#include <atomic>
 #include <vector>
 #include <Eigen/Geometry>
 #include "rclcpp/rclcpp.hpp"
 #include "geometry_msgs/msg/twist.hpp"
+#include "std_srvs/srv/set_bool.hpp"
 #include "robot_controllers/ControllerBase.h"
 #include "limxsdk/pointfoot.h"
 
@@ -21,6 +23,7 @@ class CONTROLLER_INTERFACE_PUBLIC WheelfootController : public robot_controllers
 public:
   WheelfootController();
 
+  controller_interface::InterfaceConfiguration command_interface_configuration() const override;
   bool onInit() override;
   void onUpdate() override;
   void onStart() override;
@@ -28,8 +31,9 @@ public:
 
   // Enumeration for controller modes
   enum class Mode : uint8_t {
-    STAND,  // Stand mode
-    WALK,   // Walk mode
+    STAND,    // Stand mode: one-shot open-loop ramp to standing pose
+    BALANCE,  // Balance mode: legs locked, wheels close the loop on pitch
+    WALK,     // Walk mode
   };
 
 private:
@@ -50,6 +54,30 @@ private:
 
   // Handle stand mode
   void handleStandMode();
+
+  // Handle balance mode: legs locked at initJointAngles_, wheels PD on pitch + wheel position
+  void handleBalanceMode();
+
+  // Pitch/roll angle and pitch rate of the base, same convention as computeObservation()'s IMU math
+  void computeBasePitchAndRate(double &pitch, double &pitchRate, double &roll);
+
+  // Real fall check from IMU pitch/roll, not a timer: true once either exceeds its threshold.
+  bool isFallen(double pitch, double roll);
+
+  // Switches mode_, logging the transition and doing any entry bookkeeping (e.g. resetting the
+  // balance timer/wheel baseline when entering BALANCE). See docs/superpowers/specs/
+  // 2026-12-16-balance-walk-switch-interface-design.md
+  void setMode(Mode newMode);
+  static const char *modeName(Mode m);
+
+  // Processes a pending /set_locomotion_enabled request (if any) against the rules in the design
+  // doc above, writing the result the service callback is polling for. Called once per onUpdate().
+  void processModeRequest();
+
+  // Service callback for /set_locomotion_enabled (std_srvs/SetBool). Runs on locomotion_mode_node_'s
+  // thread, not the realtime control loop; see processModeRequest() for the handshake.
+  void setLocomotionEnabledCallback(const std::shared_ptr<std_srvs::srv::SetBool::Request> request,
+                                     std::shared_ptr<std_srvs::srv::SetBool::Response> response);
 
   // Compute encoder for the controller
   void computeEncoder();
@@ -123,6 +151,36 @@ private:
 
   double wheelJointDamping_, wheelJointTorqueLimit_, ankleJointDamping_, ankleJointTorqueLimit_;
   std::vector<int> jointPosIdxs_;
+
+  // Balance mode gains (pitch PD + wheel position/velocity PD) and the admission rule for WALK.
+  double balanceTorqueLimit_{5.0};
+  double balanceKpPitch_{20.0}, balanceKdPitch_{2.0}, balanceKpPos_{5.0}, balanceKdPos_{2.0};
+  // Leg-lock gains used by STAND and BALANCE (legs held rigidly at initJointAngles_).
+  // Separate from controlCfg.stiffness/damping, which WALK's RL-policy action clamp also
+  // depends on -- the default 42/2.5 there is soft enough that the stance visibly sags
+  // under the wheels' balance torque, feeding a disturbance the balance law never sees.
+  double legLockStiffness_{150.0}, legLockDamping_{10.0};
+  double minBalanceDuration_{5.0};
+  int64_t balanceEnteredLoopCount_{0};
+  double balanceEnteredWheelPosL_{0.0}, balanceEnteredWheelPosR_{0.0};
+  // Fall detection: IMU pitch/roll past these is "fallen", not just "a timer ran out". A fall
+  // anywhere during BALANCE resets balanceEnteredLoopCount_, so min_balance_duration measures
+  // time-since-last-fall, not time-since-mode-entry.
+  double fallPitchThresholdDeg_{25.0}, fallRollThresholdDeg_{25.0};
+
+  // /set_locomotion_enabled (std_srvs/SetBool) and its cross-thread request/result handshake.
+  // The service thread posts a request and polls for a matching result; onUpdate() (the realtime
+  // loop) is the only writer of mode_/balanceEnteredLoopCount_ and is what actually decides the
+  // outcome, once per cycle, in processModeRequest(). See docs/superpowers/specs/
+  // 2026-12-16-balance-walk-switch-interface-design.md for the full contract.
+  rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr set_locomotion_enabled_srv_;
+  std::shared_ptr<rclcpp::Node> locomotion_mode_node_;
+  std::atomic<uint64_t> requestSeq_{0};
+  std::atomic<bool> requestWantWalk_{false};
+  std::atomic<uint64_t> resultSeq_{0};
+  std::atomic<bool> resultSuccess_{false};
+  std::atomic<int> resultReasonCode_{0};    // 0=none, 1=still in STAND, 2=balance not held long enough
+  std::atomic<double> resultElapsed_{0.0};
 };
 
 } // namespace robot_controllers

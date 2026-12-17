@@ -21,6 +21,7 @@ find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(realtime_tools REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(urdf REQUIRED)
 find_package(limxsdk_lowlevel REQUIRED)
@@ -45,6 +46,7 @@ ament_target_dependencies(${PROJECT_NAME}
   rclcpp_lifecycle
   realtime_tools
   geometry_msgs
+  std_srvs
   Eigen3
   urdf
   limxsdk_lowlevel

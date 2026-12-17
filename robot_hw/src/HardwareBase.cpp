@@ -145,6 +145,7 @@ std::vector<hardware_interface::CommandInterface> HardwareBase::export_command_i
         hardware_interface::CommandInterface(info_.joints[i].name, "mode", &jointData_[idx].mode_));
   }
 
+  command_interfaces.emplace_back("locomotion", "balance_active", &balanceActive_);
   return command_interfaces;
 }
 
@@ -184,7 +185,7 @@ hardware_interface::return_type HardwareBase::read(const rclcpp::Time & /*time*/
 hardware_interface::return_type HardwareBase::write(const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/) {
   // Writing commands to robot
   if (can_publish_cmd_) {
-    const double scale = std::clamp(safetyNode_->get_parameter("cmd_scale").as_double(), 0.0, 1.0);
+    const double scale = balanceActive_ == 1.0 ? 1.0 : std::clamp(safetyNode_->get_parameter("cmd_scale").as_double(), 0.0, 1.0);
     for (int i = 0; i < robot_->getMotorNumber(); ++i) {
       robotCmd_.q[i] = static_cast<float>(jointData_[i].posDes_);
       robotCmd_.dq[i] = static_cast<float>(jointData_[i].velDes_);
