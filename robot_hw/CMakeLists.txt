@@ -10,6 +10,7 @@ project(robot_hw)
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(robot_interfaces REQUIRED)
 find_package(hardware_interface REQUIRED)
 find_package(controller_interface REQUIRED)
 find_package(pluginlib REQUIRED)
@@ -30,6 +31,7 @@ add_executable(pointfoot_node
 )
 ament_target_dependencies(pointfoot_node
   rclcpp
+  robot_interfaces
   hardware_interface
   controller_manager
   controller_manager_msgs

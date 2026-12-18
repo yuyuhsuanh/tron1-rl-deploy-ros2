@@ -5,6 +5,8 @@
 #ifndef _LIMX_HARDWARE_BASE_H_
 #define _LIMX_HARDWARE_BASE_H_
 
+#include <atomic>
+#include "robot_interfaces/srv/set_mode.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "hardware_interface/system_interface.hpp"
 #include "hardware_interface/handle.hpp"
@@ -80,6 +82,8 @@ public:
    */
   void setRobotCmdEnable(bool enable) { can_publish_cmd_ = enable; }
 
+  void adjustCmdScale(double delta);
+
 protected:
   hardware_interface::HardwareInfo info_; ///< Hardware information.
   std::vector<MotorData> jointData_; ///< Data for each joint.
@@ -95,11 +99,11 @@ protected:
   bool can_publish_cmd_{true}; ///< Flag indicating if publishing robot commands is enabled.
 
   // STAND and BALANCE share full leg gains. Both command zero wheel PD.
-  double cmdScale_{0.0};
-  double unscaledPd_{0.0};
-  // Tunable online: `ros2 param set /joint_cmd_safety_node cmd_scale <value>`. Runs on its
-  // own node/thread so `ros2 param set` actually takes effect (the controller's own node
-  // in this process is never spun).
+  double balanceCmdScale_{0.0};
+  double walkCmdScale_{0.0};
+  std::string walkScaleParam_{"cmd_scale"};
+  double locomotionMode_{robot_interfaces::srv::SetMode::Response::UNKNOWN};
+  std::atomic<double> activeMode_{robot_interfaces::srv::SetMode::Response::UNKNOWN};
   rclcpp::Node::SharedPtr safetyNode_;
   bool posCmdInit_{false}; ///< Whether lastPosCmd_ has been seeded from measured position yet.
 };

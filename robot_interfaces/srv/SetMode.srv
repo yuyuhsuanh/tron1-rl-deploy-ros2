@@ -1,6 +1,7 @@
 uint8 STAND=0
 uint8 BALANCE=1
 uint8 WALK=2
+uint8 ZERO_TORQUE=3
 uint8 mode
 ---
 uint8 UNKNOWN=255

@@ -17,14 +17,14 @@ namespace robot_controllers
   controller_interface::InterfaceConfiguration WheelfootController::command_interface_configuration() const
   {
     auto config = ControllerBase::command_interface_configuration();
-    config.names.push_back("locomotion/unscaled_pd");
+    config.names.push_back("locomotion/mode");
     return config;
   }
 
   controller_interface::InterfaceConfiguration WheelfootController::state_interface_configuration() const
   {
     auto config = ControllerBase::state_interface_configuration();
-    config.names.push_back("locomotion/cmd_scale");
+    config.names.push_back("locomotion/balance_cmd_scale");
     return config;
   }
 
@@ -76,24 +76,35 @@ namespace robot_controllers
 
   void WheelfootController::onStart()
   {
+    resetStandRamp();
+    mode_ = Mode::STAND;
+    RCLCPP_INFO(rclcpp::get_logger("WheelfootController"), "Controller activated in STAND");
+  }
+
+  void WheelfootController::resetStandRamp()
+  {
     for (size_t i = 0; i < jointNames_.size(); i++)
     {
       defaultJointAngles_[i] = this->getJointStateValue(jointNames_[i], "position");
-      RCLCPP_INFO(rclcpp::get_logger("WheelfootController"), "starting hybridJointHandle: %f", defaultJointAngles_[i]);
     }
 
     loopCount_ = 0;
-
-    mode_ = Mode::STAND;
   }
 
   void WheelfootController::onUpdate()
   {
     processModeRequest();
-    setJointCommandValue("locomotion", "unscaled_pd", mode_ == Mode::WALK ? 0.0 : 1.0);
+    setJointCommandValue("locomotion", "mode", static_cast<double>(mode_));
 
     switch (mode_)
     {
+    case Mode::ZERO_TORQUE:
+      for (const auto &joint : jointNames_)
+      {
+        for (const auto *field : {"position", "velocity", "kp", "kd", "effort", "mode"})
+          setJointCommandValue(joint, field, 0.0);
+      }
+      break;
     case Mode::STAND:
       handleStandMode();
       break;
@@ -110,7 +121,7 @@ namespace robot_controllers
 
   void WheelfootController::onStop()
   {
-    setJointCommandValue("locomotion", "unscaled_pd", 0.0);
+    setJointCommandValue("locomotion", "mode", SetMode::Response::UNKNOWN);
   }
 
   // Handle walking mode
@@ -282,7 +293,7 @@ namespace robot_controllers
     // coupled cart+pendulum state, and the LQR solve is what fixes the actual signs/magnitudes.
     double uCombined = balanceKpPitch_ * (pitch - balancePitchReference_) + balanceKdPitch_ * pitchRate
                       + balanceKpPos_ * posError + balanceKdPos_ * vel;
-    const double scaledTorque = 0.5 * uCombined * getJointStateValue("locomotion", "cmd_scale");
+    const double scaledTorque = 0.5 * uCombined * getJointStateValue("locomotion", "balance_cmd_scale");
     const double tauEach = std::isfinite(scaledTorque)
         ? std::clamp(scaledTorque, -balanceTorqueLimit_, balanceTorqueLimit_) : 0.0;
 
@@ -321,6 +332,7 @@ namespace robot_controllers
   {
     switch (m)
     {
+    case Mode::ZERO_TORQUE: return "ZERO_TORQUE";
     case Mode::STAND: return "STAND";
     case Mode::BALANCE: return "BALANCE";
     case Mode::WALK: return "WALK";
@@ -331,6 +343,8 @@ namespace robot_controllers
   void WheelfootController::setMode(Mode newMode)
   {
     RCLCPP_INFO(rclcpp::get_logger("WheelfootController"), "mode changed: %s -> %s", modeName(mode_), modeName(newMode));
+    if (mode_ == Mode::ZERO_TORQUE && newMode == Mode::STAND)
+      resetStandRamp();
     if (newMode == Mode::BALANCE)
     {
       balanceEnteredLoopCount_ = loopCount_;
@@ -348,12 +362,16 @@ namespace robot_controllers
       return;
 
     resultError_ = nullptr;
-    if (target > SetMode::Request::WALK)
+    if (target > SetMode::Request::ZERO_TORQUE)
       resultError_ = "Unknown mode";
+    else if (target == SetMode::Request::ZERO_TORQUE && mode_ != Mode::ZERO_TORQUE)
+      setMode(Mode::ZERO_TORQUE);
     else if (target != static_cast<int>(mode_))
     {
       const Mode next = static_cast<Mode>(target);
-      if (mode_ != Mode::BALANCE && next != Mode::BALANCE)
+      if (mode_ == Mode::ZERO_TORQUE && next != Mode::STAND)
+        resultError_ = "ZERO_TORQUE can only exit to STAND";
+      else if (mode_ != Mode::ZERO_TORQUE && mode_ != Mode::BALANCE && next != Mode::BALANCE)
         resultError_ = "Transition requires BALANCE";
       else if (mode_ == Mode::STAND && loopCount_ < standDuration_ * loopFrequency_)
         resultError_ = "STAND ramp still in progress";

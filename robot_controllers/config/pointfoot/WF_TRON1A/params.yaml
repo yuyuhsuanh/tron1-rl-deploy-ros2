@@ -1,3 +1,8 @@
+/joint_cmd_safety_node:
+  ros__parameters:
+    balance_cmd_scale: 0.5
+    walk_cmd_scale: 0.5
+
 /**:
   ros__parameters:
     ControllerCfg:
@@ -68,7 +73,7 @@
       # BALANCE mode: legs locked at joint_angle below, wheels driven by torque from a full-state
       # LQR law (pitch, pitch rate, wheel position/velocity relative to BALANCE entry), split
       # evenly per wheel:
-      #   tau_each before clipping = cmd_scale * (kp_pitch*(pitch - pitch_reference_rad) + kd_pitch*pitch_rate + kp_pos*wheel_pos_err + kd_pos*wheel_vel) / 2
+      #   tau_each before clipping = balance_cmd_scale * (kp_pitch*(pitch - pitch_reference_rad) + kd_pitch*pitch_rate + kp_pos*wheel_pos_err + kd_pos*wheel_vel) / 2
       # All terms carry the SAME sign -- this is -Kx for the coupled cart+pendulum state, not a
       # "subtract the error" PD law. Gains from LQR on a linearized planar wheeled-inverted-
       # pendulum model (mass/CoM/inertia from const.xacro); see design doc for the derivation.
@@ -81,7 +86,7 @@
           abad_R_Joint: -0.070
           hip_R_Joint: -0.210
           knee_R_Joint: -0.540
-        wheel_torque_limit: 10.0  # N·m per wheel, applied after cmd_scale
+        wheel_torque_limit: 10.0  # N·m per wheel, applied after balance_cmd_scale
         # LQR gains re-derived and cross-checked directly against the masses/inertias/CoMs in
         # the actual simulated model (tron1-mujoco-sim .../WF_TRON1A/xml/robot.xml), not just
         # hand-transcribed xacro constants. Slightly more aggressive than the first LQR solve

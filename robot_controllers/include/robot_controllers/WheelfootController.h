@@ -35,6 +35,7 @@ public:
     STAND = SetMode::Request::STAND,
     BALANCE = SetMode::Request::BALANCE,
     WALK = SetMode::Request::WALK,
+    ZERO_TORQUE = SetMode::Request::ZERO_TORQUE,
   };
 
 private:
@@ -54,6 +55,7 @@ private:
   void handleWalkMode();
 
   // Handle stand mode
+  void resetStandRamp();
   void handleStandMode();
 
   // Handle balance mode: legs locked at balanceJointAngles_, wheels LQR on pitch + wheel position

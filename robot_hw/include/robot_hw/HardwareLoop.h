@@ -66,6 +66,7 @@ public:
    * @param enable True to enable publishing of robot commands, False to disable.
    */
   void setRobotCmdEnable(bool enable);
+  void adjustCmdScale(double delta) { hardware_->adjustCmdScale(delta); }
 
   /**
    * @brief Enables or disables the ability to publish robot commands.

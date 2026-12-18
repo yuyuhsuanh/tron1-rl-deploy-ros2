@@ -145,24 +145,60 @@ ros2 interface show robot_interfaces/srv/SetMode
 The controller starts in STAND. After the one-second ramp, the legs hold the
 configured pose and both wheels remain unpowered until a mode request.
 Keep the robot supported. The following commands are individual examples.
-Choose the next adjacent mode only when ready.
+On WF hardware, L1 + Y activates the controller in STAND. Once active, the
+following chords request modes via `/set_mode` and log the outcome. Release
+the face button before requesting another mode. A held button does not retry.
+
+| Chord | Request |
+| --- | --- |
+| L1 + Y | STAND |
+| L1 + B | BALANCE |
+| L1 + A | WALK |
+| L1 + X | ZERO_TORQUE, with priority over the other chords |
+
+L1 + X leaves the process running. It requires a responsive controller and
+service. Keep the independent robot emergency stop available.
 
 | Target | Command |
 | --- | --- |
+| ZERO_TORQUE | `ros2 service call /set_mode robot_interfaces/srv/SetMode "{mode: 3}"` |
 | STAND | `ros2 service call /set_mode robot_interfaces/srv/SetMode "{mode: 0}"` |
 | BALANCE | `ros2 service call /set_mode robot_interfaces/srv/SetMode "{mode: 1}"` |
 | WALK | `ros2 service call /set_mode robot_interfaces/srv/SetMode "{mode: 2}"` |
 
-Only STAND ↔ BALANCE ↔ WALK transitions are allowed. Repeating the current
-mode succeeds without resetting timers or wheel references. Returning to
-STAND immediately removes wheel torque and holds the pose without replaying
-the ramp. Support the robot before requesting STAND.
+Normal transitions follow STAND ↔ BALANCE ↔ WALK. Every active mode can
+enter ZERO_TORQUE directly. Its only exit is STAND. Repeating the current
+mode leaves timers and wheel references intact.
+Support the robot before requesting STAND or ZERO_TORQUE. ZERO_TORQUE clears
+all eight motor commands immediately, even during the STAND ramp. It provides
+no active damping or support. ZERO_TORQUE → STAND starts a fresh one-second
+ramp from measured angles. BALANCE → STAND holds the pose without replaying
+the ramp.
 
-In BALANCE, `cmd_scale` starts at zero on a fresh process and persists across
-mode changes. Check it with `ros2 param get /joint_cmd_safety_node cmd_scale`.
-Set it with `ros2 param set /joint_cmd_safety_node cmd_scale 1.0` for full
-wheel feedback. Verify stability before WALK. The five-second BALANCE timer
-still runs at zero scale and resets on a detected fall.
+Wheel-foot replaces `cmd_scale` with two independent parameters on
+`/joint_cmd_safety_node`. WF_TRON1A loads both defaults (0.5) from
+`robot_controllers/config/pointfoot/WF_TRON1A/params.yaml` at startup.
+Both values are clamped to [0, 1] and
+persist across mode changes. STAND and ZERO_TORQUE ignore both.
+
+| Parameter | Effect |
+| --- | --- |
+| `balance_cmd_scale` | Scales BALANCE wheel torque before the per-wheel limit. Leg PD stays at full gains. |
+| `walk_cmd_scale` | Scales WALK leg Kp/Kd and wheel Kd. |
+
+Tap D-pad up or down without L1/R1 to add or subtract 0.1 from the
+active mode's parameter. Holding the button does not repeat. The terminal
+logs the change. Both values survive mode changes, including ZERO_TORQUE,
+until the process exits. The D-pad and ROS parameter commands share the same values.
+
+Check both values before switching. A zero WALK scale removes active PD support
+even if BALANCE is at full scale. The five-second BALANCE timer still runs at
+zero scale and resets on a detected fall. Verify stability before WALK.
+
+```bash
+ros2 param get /joint_cmd_safety_node balance_cmd_scale
+ros2 param get /joint_cmd_safety_node walk_cmd_scale
+```
 
 Check `success`, `current_mode` and `message` after each call. A value of 255
 means the mode could not be confirmed. The former SetBool service is removed.

@@ -22,6 +22,7 @@ def main():
         return result.message
 
     stand, balance, walk = SetMode.Request.STAND, SetMode.Request.BALANCE, SetMode.Request.WALK
+    zero = SetMode.Request.ZERO_TORQUE
     call(balance, SetMode.Response.UNKNOWN, False)
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
@@ -34,6 +35,20 @@ def main():
     call(walk, stand, False)
     call(255, stand, False)
     call(stand, stand)
+    call(zero, zero)
+    call(zero, zero)
+    call(balance, zero, False)
+    call(walk, zero, False)
+    call(stand, stand)
+    assert 'ramp' in call(balance, stand, False)
+    call(zero, zero)
+    call(stand, stand)
+    time.sleep(1.3)
+    call(balance, balance)
+    call(zero, zero)
+    call(balance, zero, False)
+    call(stand, stand)
+    time.sleep(1.3)
     call(balance, balance)
     call(walk, balance, False)
     call(stand, stand)
@@ -46,6 +61,10 @@ def main():
     call(stand, walk, False)
     call(balance, balance)
     call(walk, balance, False)
+    time.sleep(5.6)
+    call(walk, walk)
+    call(zero, zero)
+    call(walk, zero, False)
     call(stand, stand)
     node.destroy_node()
     rclpy.shutdown()

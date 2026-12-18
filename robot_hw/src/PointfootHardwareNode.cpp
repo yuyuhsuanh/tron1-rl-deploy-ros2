@@ -8,6 +8,10 @@
 #include "geometry_msgs/msg/twist.hpp"
 #include "robot_hw/PointfootHardware.h"
 #include "robot_hw/HardwareLoop.h"
+#include "robot_interfaces/srv/set_mode.hpp"
+
+using SetMode = robot_interfaces::srv::SetMode;
+static rclcpp::Client<SetMode>::SharedPtr mode_client_;
 
 // Controller name
 static std::string controller_name_ = "";
@@ -72,30 +76,66 @@ static void subscribeDiagnosticValueCallback(const limxsdk::DiagnosticValueConst
   }
 }
 
-/**
- * @brief Callback function for handling joystick input
- * 
- * This function processes joystick input to start and stop the robot controller and publish
- * velocity commands based on the joystick axes.
- * 
- * @param msg Shared pointer to the received joystick message
- */
-static void subscribeSensorJoyCallback(const limxsdk::SensorJoyConstPtr& msg) {
-  // Logic for starting controller
-  int BTN_L1, BTN_Y, BTN_X;
-  if (declareAndCheckParameter("joystick_buttons.L1", BTN_L1) && declareAndCheckParameter("joystick_buttons.Y", BTN_Y)) {
-    if (msg->buttons[BTN_L1] == 1 && msg->buttons[BTN_Y] == 1) {
-      hw_loop_->startController(controller_name_);
-    }
+static void requestJoystickMode(uint8_t mode, const char *name) {
+  const auto logger = rclcpp::get_logger("PointfootHardwareNode");
+  RCLCPP_INFO(logger, "Joystick requested %s", name);
+  // First activation starts in STAND. Subsequent requests use the controller's transition rules.
+  if (mode == SetMode::Request::STAND && hw_loop_->startController(controller_name_))
+    return;
+  if (!mode_client_)
+    return;
+  if (!mode_client_->service_is_ready()) {
+    RCLCPP_WARN(logger, "%s unavailable: /set_mode not ready", name);
+    return;
   }
 
-  // Logic for stopping controller
-  if (declareAndCheckParameter("joystick_buttons.L1", BTN_L1) && declareAndCheckParameter("joystick_buttons.X", BTN_X)) {
-    if (msg->buttons[BTN_L1] == 1 && msg->buttons[BTN_X] == 1) {
-      RCLCPP_FATAL(rclcpp::get_logger("PointfootHardwareNode"), "L1 + X stopping controller!");
-      hw_loop_->stopController(controller_name_);
-      abort();
-    }
+  auto request = std::make_shared<SetMode::Request>();
+  request->mode = mode;
+  mode_client_->prune_requests_older_than(std::chrono::system_clock::now() - std::chrono::seconds(1));
+  mode_client_->async_send_request(request, [logger, name](rclcpp::Client<SetMode>::SharedFuture future) {
+    const auto result = future.get();
+    if (result->success)
+      RCLCPP_INFO(logger, "Joystick mode confirmed: %s", name);
+    else
+      RCLCPP_WARN(logger, "Joystick %s rejected: %s (current_mode=%u)", name,
+                  result->message.c_str(), static_cast<unsigned>(result->current_mode));
+  });
+}
+
+static void subscribeSensorJoyCallback(const limxsdk::SensorJoyConstPtr& msg) {
+  const auto pressed = [&](const char *button) {
+    int index = -1;
+    return declareAndCheckParameter(std::string("joystick_buttons.") + button, index)
+        && index >= 0 && static_cast<size_t>(index) < msg->buttons.size() && msg->buttons[index] == 1;
+  };
+  const bool l1 = pressed("L1");
+  const bool y = l1 && pressed("Y");
+  const bool b = l1 && pressed("B");
+  const bool a = l1 && pressed("A");
+  const bool x = l1 && pressed("X");
+  // Require release after a request or ambiguous chord, even when the request was denied.
+  static bool held = false;
+  static bool prev_x = false;
+  if (mode_client_ && x && !prev_x) {
+    requestJoystickMode(SetMode::Request::ZERO_TORQUE, "ZERO_TORQUE");
+  } else if (!held && !x && y + b + a == 1) {
+    if (y)
+      requestJoystickMode(SetMode::Request::STAND, "STAND");
+    else if (mode_client_ && b)
+      requestJoystickMode(SetMode::Request::BALANCE, "BALANCE");
+    else if (mode_client_ && a)
+      requestJoystickMode(SetMode::Request::WALK, "WALK");
+  }
+  prev_x = x;
+  held = x || y || b || a;
+
+  if (mode_client_) {
+    static bool directionHeld = false;
+    const bool up = pressed("U");
+    const bool down = pressed("D");
+    if (!directionHeld && !held && !l1 && !pressed("R1") && up != down)
+      hw_loop_->adjustCmdScale(up ? 0.1 : -0.1);
+    directionHeld = up || down;
   }
 
   // Publishing cmd_vel based on joystick input (publisher is null when use_joystick_cmd_vel is false)
@@ -103,7 +143,10 @@ static void subscribeSensorJoyCallback(const limxsdk::SensorJoyConstPtr& msg) {
   if (cmd_vel_pub_ && declareAndCheckParameter("joystick_axes.left_horizon", left_horizon) 
     && declareAndCheckParameter("joystick_axes.left_vertical", left_vertical)
     && declareAndCheckParameter("joystick_axes.right_horizon", right_horizon)
-    && declareAndCheckParameter("joystick_axes.right_vertical", right_vertical)) {
+    && declareAndCheckParameter("joystick_axes.right_vertical", right_vertical)
+    && static_cast<size_t>(left_vertical) < msg->axes.size()
+    && static_cast<size_t>(left_horizon) < msg->axes.size()
+    && static_cast<size_t>(right_horizon) < msg->axes.size()) {
     static rclcpp::Time lastpub;
     rclcpp::Time now = rclcpp::Clock().now();
     if (fabs((now - lastpub).seconds()) >= (1.0 / 30)) {
@@ -191,6 +234,9 @@ int main(int argc, char* argv[]) {
   if (use_joystick_cmd_vel) {
     cmd_vel_pub_ = hw_loop_->getNode()->create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
   }
+
+  if (controller_name_ == "WheelfootController")
+    mode_client_ = hw_loop_->getNode()->create_client<SetMode>("/set_mode");
 
   // Subscribe to joystick and diagnostic messages
   robot_->subscribeSensorJoy(&subscribeSensorJoyCallback);

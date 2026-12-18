@@ -5,9 +5,11 @@
 #include "robot_hw/HardwareBase.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <thread>
 
 namespace robot_hw {
+using Mode = robot_interfaces::srv::SetMode::Request;
 
 /**
  * @class HardwareBase
@@ -40,13 +42,36 @@ HardwareBase::HardwareBase(limxsdk::ApiBase* robot) : robot_(robot) {
     imuDataBuffer_.writeFromNonRT(*msg);
   });
 
-  // Safety filter parameter, online-tunable: `ros2 param set /joint_cmd_safety_node cmd_scale <value>`.
-  // use_global_arguments(false): keep this name even when the launch file's
-  // `-r __node:=robot_hw_node` remap is in effect, otherwise this node collides
-  // with robot_hw_node (and any other default-NodeOptions node in the process).
-  safetyNode_ = std::make_shared<rclcpp::Node>("joint_cmd_safety_node", rclcpp::NodeOptions().use_global_arguments(false));
-  safetyNode_->declare_parameter<double>("cmd_scale", 0.0);
+  safetyNode_ = std::make_shared<rclcpp::Node>("joint_cmd_safety_node");
+  // Preserve the existing cmd_scale interface for point-foot and sole-foot robots.
+  const char *robotType = std::getenv("ROBOT_TYPE");
+  if (robotType && std::string(robotType).find("WF") != std::string::npos) {
+    walkScaleParam_ = "walk_cmd_scale";
+    safetyNode_->declare_parameter<double>("balance_cmd_scale", 0.0);
+  }
+  safetyNode_->declare_parameter<double>(walkScaleParam_, 0.0);
   std::thread([this]() { rclcpp::spin(safetyNode_); }).detach();
+}
+
+void HardwareBase::adjustCmdScale(double delta) {
+  // Use the mode actually written by the control loop, including changes from /set_mode.
+  const double mode = activeMode_.load();
+  if (mode != Mode::BALANCE && mode != Mode::WALK) {
+    RCLCPP_INFO(safetyNode_->get_logger(), "D-pad ignored outside BALANCE and WALK");
+    return;
+  }
+  const char *name = mode == Mode::BALANCE ? "balance_cmd_scale" : "walk_cmd_scale";
+  const double current = safetyNode_->get_parameter(name).as_double();
+  const double scale = std::isfinite(current) ? std::clamp(current, 0.0, 1.0) : 0.0;
+  double next = std::clamp(scale + delta, 0.0, 1.0);
+  // Eliminate floating-point residue after repeated 0.1 steps.
+  if (next < 1e-12) next = 0.0;
+  if (next > 1.0 - 1e-12) next = 1.0;
+  const auto result = safetyNode_->set_parameter(rclcpp::Parameter(name, next));
+  if (result.successful)
+    RCLCPP_INFO(safetyNode_->get_logger(), "%s: %.3f -> %.3f", name, scale, next);
+  else
+    RCLCPP_WARN(safetyNode_->get_logger(), "%s rejected: %s", name, result.reason.c_str());
 }
 
 /**
@@ -116,7 +141,7 @@ std::vector<hardware_interface::StateInterface> HardwareBase::export_state_inter
   state_interfaces.emplace_back(
       hardware_interface::StateInterface("imu", "linear_acceleration.z", &imuData_.linear_acceleration_z_));
 
-  state_interfaces.emplace_back("locomotion", "cmd_scale", &cmdScale_);
+  state_interfaces.emplace_back("locomotion", "balance_cmd_scale", &balanceCmdScale_);
   return state_interfaces;
 }
 
@@ -147,7 +172,7 @@ std::vector<hardware_interface::CommandInterface> HardwareBase::export_command_i
         hardware_interface::CommandInterface(info_.joints[i].name, "mode", &jointData_[idx].mode_));
   }
 
-  command_interfaces.emplace_back("locomotion", "unscaled_pd", &unscaledPd_);
+  command_interfaces.emplace_back("locomotion", "mode", &locomotionMode_);
   return command_interfaces;
 }
 
@@ -161,8 +186,13 @@ std::string HardwareBase::get_name() const {
 }
 
 hardware_interface::return_type HardwareBase::read(const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/) {
-  const double scale = safetyNode_->get_parameter("cmd_scale").as_double();
-  cmdScale_ = std::isfinite(scale) ? std::clamp(scale, 0.0, 1.0) : 0.0;
+  const auto readScale = [this](const std::string &name) {
+    const double value = safetyNode_->get_parameter(name).as_double();
+    return std::isfinite(value) ? std::clamp(value, 0.0, 1.0) : 0.0;
+  };
+  walkCmdScale_ = readScale(walkScaleParam_);
+  if (walkScaleParam_ == "walk_cmd_scale")
+    balanceCmdScale_ = readScale("balance_cmd_scale");
 
   // Reading robot state
   limxsdk::RobotState robotState = *robotStateBuffer_.readFromRT();
@@ -190,7 +220,8 @@ hardware_interface::return_type HardwareBase::read(const rclcpp::Time & /*time*/
 hardware_interface::return_type HardwareBase::write(const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/) {
   // Writing commands to robot
   if (can_publish_cmd_) {
-    const double scale = unscaledPd_ == 1.0 ? 1.0 : cmdScale_;
+    const bool fullPd = locomotionMode_ == Mode::STAND || locomotionMode_ == Mode::BALANCE;
+    const double scale = fullPd ? 1.0 : walkCmdScale_;
     for (int i = 0; i < robot_->getMotorNumber(); ++i) {
       robotCmd_.q[i] = static_cast<float>(jointData_[i].posDes_);
       robotCmd_.dq[i] = static_cast<float>(jointData_[i].velDes_);
@@ -203,6 +234,7 @@ hardware_interface::return_type HardwareBase::write(const rclcpp::Time & /*time*
 
     // Publishing robot commands
     robot_->publishRobotCmd(robotCmd_);
+    activeMode_.store(locomotionMode_);
   }
 
   return hardware_interface::return_type::OK;
